@@ -4,15 +4,14 @@
 // hand-off to the current Copilot session for deeper review.
 
 import { joinSession, createCanvas, CanvasError } from "@github/copilot-sdk/extension";
+import manifest from "./extension.json" with { type: "json" };
 import { detectRepo } from "./github.mjs";
 import { startInstanceServer } from "./server.mjs";
 import { getStore } from "./store.mjs";
 import { formatDiff } from "./model.mjs";
 import { AgentResultValidationError, AgentTracker } from "./agents.mjs";
 
-const CANVAS_ID = "dependabot-triage";
 const AUTO_REFRESH_MS = 5 * 60_000;
-const REPO_PATTERN = "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$";
 
 const instances = new Map(); // instanceId -> { server, store, uiState }
 let detectedRepo = null;
@@ -221,240 +220,129 @@ function buildCombinePrompt(store, instanceId, request, note, { background = fal
     return lines.join("\n");
 }
 
-const filterSchema = {
-    q: { type: "string", description: "Free-text filter over title, PR number, directory and dependency names." },
-    ecosystem: { type: "string", description: "Ecosystem, e.g. npm, nuget, actions." },
-    status: { type: "string", enum: ["", "ready", "needs-review", "failing", "pending", "conflicts", "behind", "draft", "unknown"] },
-    updateType: { type: "string", enum: ["", "major", "minor", "patch", "other"] },
-    securityOnly: { type: "boolean" },
+const [canvasManifest] = manifest.canvases;
+
+const actionHandlers = {
+    refresh: async (ctx) => {
+        const { store } = instanceFor(ctx);
+        await store.refresh();
+        return { ok: true, counts: store.snapshot().counts, error: store.error, alertsError: store.alertsError };
+    },
+    get_summary: async (ctx) => {
+        const { store, uiState } = instanceFor(ctx);
+        const snap = store.snapshot();
+        const ecosystems = {};
+        for (const p of snap.prs) ecosystems[p.ecosystem] = (ecosystems[p.ecosystem] ?? 0) + 1;
+        return {
+            repo: snap.repo,
+            loading: snap.loading,
+            error: snap.error,
+            alertsError: snap.alertsError,
+            lastRefreshed: snap.lastRefreshed,
+            counts: snap.counts,
+            ecosystems,
+            topDependencyClusters: snap.dependencyClusters.slice(0, 10).map((c) => ({ name: c.name, ecosystem: c.ecosystem, targets: c.targets, prCount: c.prs.length, samplePrs: c.prs.slice(0, 5), statuses: c.statuses })),
+            topFileHotspots: snap.fileHotspots.slice(0, 10).map((h) => ({ path: h.path, prCount: h.prs.length, prs: h.prs.slice(0, 10) })),
+            unaddressedAlerts: snap.alerts.filter((a) => !a.fixedBy.length).slice(0, 20).map((a) => ({ number: a.number, severity: a.severity, package: a.package, manifestPath: a.manifestPath, ghsa: a.ghsa })),
+            combined: snap.combined.map((c) => ({ id: c.id, status: c.status, prNumber: c.prNumber, prState: c.prState, prCount: c.numbers.length, included: c.included.length, excluded: c.excluded.length, requestedAt: c.requestedAt })),
+            agents: agents.list(store.repo).map((a) => ({ agentId: a.agentId, name: a.name, kinds: a.kinds, status: a.status, prCount: a.numbers.length, requestIds: a.requestIds, lastPromptAt: a.lastPromptAt, latestIntent: a.latestIntent, error: a.error })),
+            ui: uiState,
+        };
+    },
+    list_prs: async (ctx) => {
+        const { store } = instanceFor(ctx);
+        const f = ctx.input ?? {};
+        const q = f.q?.toLowerCase();
+        const dep = f.dependency?.toLowerCase();
+        const rows = store.snapshot().prs.filter((p) =>
+            (!q || [p.title, `#${p.number}`, p.directory, ...p.updates.map((u) => u.name)].join(" ").toLowerCase().includes(q)) &&
+            (!f.ecosystem || p.ecosystem === f.ecosystem) &&
+            (!f.status || p.status === f.status) &&
+            (!f.updateType || p.highestUpdateType === f.updateType) &&
+            (!f.securityOnly || p.security.fixes.length || p.security.related.length) &&
+            (!dep || p.updates.some((u) => u.name.toLowerCase() === dep)),
+        );
+        return { total: rows.length, prs: rows.slice(0, f.limit ?? 100).map(compactPr) };
+    },
+    get_pr: async (ctx) => {
+        const { store } = instanceFor(ctx);
+        const number = ctx.input.number;
+        if (!store.prs.has(number)) throw new CanvasError("pr_not_found", `#${number} is not an open Dependabot PR in ${store.repo}.`);
+        const details = await store.getDetails(number);
+        const pr = store.getPr(number);
+        const snap = store.snapshot();
+        return {
+            ...compactPr(pr),
+            title: pr.title,
+            updatesDetailed: pr.updates,
+            files: pr.files,
+            checks: details.checks,
+            recentComments: details.comments.slice(-5),
+            alerts: snap.alerts.filter((a) => a.fixedBy.includes(number) || a.relatedPrs.includes(number)),
+            overlaps: pr.overlaps,
+            agentReview: pr.agentReview,
+        };
+    },
+    get_pr_diff: async (ctx) => {
+        const { store } = instanceFor(ctx);
+        const { number, path, maxLines = 400, includeLockfiles = false } = ctx.input;
+        if (!store.prs.has(number)) throw new CanvasError("pr_not_found", `#${number} is not an open Dependabot PR in ${store.repo}.`);
+        let diff;
+        try {
+            diff = await store.getDiff(number);
+        } catch (e) {
+            throw new CanvasError("diff_unavailable", e.message.split("\n")[0]);
+        }
+        if (path && !diff.files.some((f) => f.path === path)) {
+            throw new CanvasError("file_not_in_diff", `${path} is not changed by #${number}. Files: ${diff.files.map((f) => f.path).join(", ")}`);
+        }
+        const { text, omitted } = formatDiff(diff, { path, maxLines, includeLockfiles });
+        return {
+            number,
+            headOid: diff.headOid,
+            files: diff.files.map((f) => ({ path: f.path, status: f.status, additions: f.additions, deletions: f.deletions, lockfile: f.lockfile, binary: f.binary })),
+            omitted,
+            diff: text,
+        };
+    },
+    focus_pr: async (ctx) => {
+        const { server } = instanceFor(ctx);
+        server.sendCommand({ type: "focus", number: ctx.input.number });
+        return { ok: true };
+    },
+    select_prs: async (ctx) => {
+        const { server } = instanceFor(ctx);
+        server.sendCommand({ type: "select", numbers: ctx.input.numbers, replace: ctx.input.replace !== false });
+        return { ok: true, selected: ctx.input.numbers.length };
+    },
+    set_filters: async (ctx) => {
+        const { server } = instanceFor(ctx);
+        server.sendCommand({ type: "filters", ...ctx.input });
+        return { ok: true };
+    },
+    record_review: async (ctx) => {
+        const { store } = instanceFor(ctx);
+        await store.recordReview(ctx.input.numbers, { verdict: ctx.input.verdict, summary: ctx.input.summary });
+        return { ok: true };
+    },
+    record_combined_pr: async (ctx) => {
+        const { store } = instanceFor(ctx);
+        if (!ctx.input?.requestId && !ctx.input?.included?.length) throw new CanvasError("invalid_input", "Pass requestId, or the included PR numbers.");
+        try {
+            const rec = await store.recordCombinedPr(ctx.input);
+            return { ok: true, id: rec.id, status: rec.status, prNumber: rec.prNumber, prState: rec.prState, included: rec.included.length, excluded: rec.excluded.length };
+        } catch (e) {
+            throw new CanvasError("record_failed", e.message.split("\n")[0]);
+        }
+    },
 };
 
 const canvas = createCanvas({
-    id: CANVAS_ID,
-    displayName: "Dependabot triage",
-    description: "Triage open Dependabot PRs: checks, mergeability, related security alerts and overlaps, with sign-off, merge and Dependabot commands.",
-    inputSchema: {
-        type: "object",
-        properties: {
-            repo: { type: "string", pattern: REPO_PATTERN, description: "owner/name; defaults to the current repository." },
-        },
-        additionalProperties: false,
-    },
-    actions: [
-        {
-            name: "refresh",
-            description: "Reload open Dependabot PRs, mergeability and security alerts from GitHub.",
-            handler: async (ctx) => {
-                const { store } = instanceFor(ctx);
-                await store.refresh();
-                return { ok: true, counts: store.snapshot().counts, error: store.error, alertsError: store.alertsError };
-            },
-        },
-        {
-            name: "get_summary",
-            description: "Counts by status, security alert coverage, biggest overlap clusters and what the user is currently looking at.",
-            handler: async (ctx) => {
-                const { store, uiState } = instanceFor(ctx);
-                const snap = store.snapshot();
-                const ecosystems = {};
-                for (const p of snap.prs) ecosystems[p.ecosystem] = (ecosystems[p.ecosystem] ?? 0) + 1;
-                return {
-                    repo: snap.repo,
-                    loading: snap.loading,
-                    error: snap.error,
-                    alertsError: snap.alertsError,
-                    lastRefreshed: snap.lastRefreshed,
-                    counts: snap.counts,
-                    ecosystems,
-                    topDependencyClusters: snap.dependencyClusters.slice(0, 10).map((c) => ({ name: c.name, ecosystem: c.ecosystem, targets: c.targets, prCount: c.prs.length, samplePrs: c.prs.slice(0, 5), statuses: c.statuses })),
-                    topFileHotspots: snap.fileHotspots.slice(0, 10).map((h) => ({ path: h.path, prCount: h.prs.length, prs: h.prs.slice(0, 10) })),
-                    unaddressedAlerts: snap.alerts.filter((a) => !a.fixedBy.length).slice(0, 20).map((a) => ({ number: a.number, severity: a.severity, package: a.package, manifestPath: a.manifestPath, ghsa: a.ghsa })),
-                    combined: snap.combined.map((c) => ({ id: c.id, status: c.status, prNumber: c.prNumber, prState: c.prState, prCount: c.numbers.length, included: c.included.length, excluded: c.excluded.length, requestedAt: c.requestedAt })),
-                    agents: agents.list(store.repo).map((a) => ({ agentId: a.agentId, name: a.name, kinds: a.kinds, status: a.status, prCount: a.numbers.length, requestIds: a.requestIds, lastPromptAt: a.lastPromptAt, latestIntent: a.latestIntent, error: a.error })),
-                    ui: uiState,
-                };
-            },
-        },
-        {
-            name: "list_prs",
-            description: "List open Dependabot PRs (compact rows), optionally filtered.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    ...filterSchema,
-                    dependency: { type: "string", description: "Exact dependency name (case-insensitive)." },
-                    limit: { type: "integer", minimum: 1, maximum: 500 },
-                },
-                additionalProperties: false,
-            },
-            handler: async (ctx) => {
-                const { store } = instanceFor(ctx);
-                const f = ctx.input ?? {};
-                const q = f.q?.toLowerCase();
-                const dep = f.dependency?.toLowerCase();
-                const rows = store.snapshot().prs.filter((p) =>
-                    (!q || [p.title, `#${p.number}`, p.directory, ...p.updates.map((u) => u.name)].join(" ").toLowerCase().includes(q)) &&
-                    (!f.ecosystem || p.ecosystem === f.ecosystem) &&
-                    (!f.status || p.status === f.status) &&
-                    (!f.updateType || p.highestUpdateType === f.updateType) &&
-                    (!f.securityOnly || p.security.fixes.length || p.security.related.length) &&
-                    (!dep || p.updates.some((u) => u.name.toLowerCase() === dep)),
-                );
-                return { total: rows.length, prs: rows.slice(0, f.limit ?? 100).map(compactPr) };
-            },
-        },
-        {
-            name: "get_pr",
-            description: "Full details for one PR, including individual check runs, related alerts and overlaps.",
-            inputSchema: { type: "object", properties: { number: { type: "integer" } }, required: ["number"], additionalProperties: false },
-            handler: async (ctx) => {
-                const { store } = instanceFor(ctx);
-                const number = ctx.input.number;
-                if (!store.prs.has(number)) throw new CanvasError("pr_not_found", `#${number} is not an open Dependabot PR in ${store.repo}.`);
-                const details = await store.getDetails(number);
-                const pr = store.getPr(number);
-                const snap = store.snapshot();
-                return {
-                    ...compactPr(pr),
-                    title: pr.title,
-                    updatesDetailed: pr.updates,
-                    files: pr.files,
-                    checks: details.checks,
-                    recentComments: details.comments.slice(-5),
-                    alerts: snap.alerts.filter((a) => a.fixedBy.includes(number) || a.relatedPrs.includes(number)),
-                    overlaps: pr.overlaps,
-                    agentReview: pr.agentReview,
-                };
-            },
-        },
-        {
-            name: "get_pr_diff",
-            description: "Unified diff for one PR. Lockfiles are summarised unless includeLockfiles is set or a single path is requested.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    number: { type: "integer" },
-                    path: { type: "string", description: "Only return the diff for this file." },
-                    maxLines: { type: "integer", minimum: 1, maximum: 5000, description: "Line budget across files (default 400)." },
-                    includeLockfiles: { type: "boolean" },
-                },
-                required: ["number"],
-                additionalProperties: false,
-            },
-            handler: async (ctx) => {
-                const { store } = instanceFor(ctx);
-                const { number, path, maxLines = 400, includeLockfiles = false } = ctx.input;
-                if (!store.prs.has(number)) throw new CanvasError("pr_not_found", `#${number} is not an open Dependabot PR in ${store.repo}.`);
-                let diff;
-                try {
-                    diff = await store.getDiff(number);
-                } catch (e) {
-                    throw new CanvasError("diff_unavailable", e.message.split("\n")[0]);
-                }
-                if (path && !diff.files.some((f) => f.path === path)) {
-                    throw new CanvasError("file_not_in_diff", `${path} is not changed by #${number}. Files: ${diff.files.map((f) => f.path).join(", ")}`);
-                }
-                const { text, omitted } = formatDiff(diff, { path, maxLines, includeLockfiles });
-                return {
-                    number,
-                    headOid: diff.headOid,
-                    files: diff.files.map((f) => ({ path: f.path, status: f.status, additions: f.additions, deletions: f.deletions, lockfile: f.lockfile, binary: f.binary })),
-                    omitted,
-                    diff: text,
-                };
-            },
-        },
-        {
-            name: "focus_pr",
-            description: "Select and show a PR in the canvas UI.",
-            inputSchema: { type: "object", properties: { number: { type: "integer" } }, required: ["number"], additionalProperties: false },
-            handler: async (ctx) => {
-                const { server } = instanceFor(ctx);
-                server.sendCommand({ type: "focus", number: ctx.input.number });
-                return { ok: true };
-            },
-        },
-        {
-            name: "select_prs",
-            description: "Tick PRs in the canvas so the user can apply a bulk action (the user still confirms any approve/merge).",
-            inputSchema: {
-                type: "object",
-                properties: { numbers: { type: "array", items: { type: "integer" } }, replace: { type: "boolean", description: "Replace the current selection (default true)." } },
-                required: ["numbers"],
-                additionalProperties: false,
-            },
-            handler: async (ctx) => {
-                const { server } = instanceFor(ctx);
-                server.sendCommand({ type: "select", numbers: ctx.input.numbers, replace: ctx.input.replace !== false });
-                return { ok: true, selected: ctx.input.numbers.length };
-            },
-        },
-        {
-            name: "set_filters",
-            description: "Change the canvas filters, grouping or tab.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    ...filterSchema,
-                    groupBy: { type: "string", enum: ["dependency", "directory", "ecosystem", "status", "none"] },
-                    tab: { type: "string", enum: ["prs", "alerts", "overlaps"] },
-                },
-                additionalProperties: false,
-            },
-            handler: async (ctx) => {
-                const { server } = instanceFor(ctx);
-                server.sendCommand({ type: "filters", ...ctx.input });
-                return { ok: true };
-            },
-        },
-        {
-            name: "record_review",
-            description: "Record the agent's review verdict for one or more PRs so it shows in the canvas.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    numbers: { type: "array", items: { type: "integer" }, minItems: 1 },
-                    verdict: { type: "string", enum: ["safe", "caution", "blocked"] },
-                    summary: { type: "string", maxLength: 4000 },
-                },
-                required: ["numbers", "verdict", "summary"],
-                additionalProperties: false,
-            },
-            handler: async (ctx) => {
-                const { store } = instanceFor(ctx);
-                await store.recordReview(ctx.input.numbers, { verdict: ctx.input.verdict, summary: ctx.input.summary });
-                return { ok: true };
-            },
-        },
-        {
-            name: "record_combined_pr",
-            description: "Record the pull request the agent opened to replace a group of Dependabot PRs (from a canvas combine request), so the canvas can mark the originals as superseded.",
-            inputSchema: {
-                type: "object",
-                properties: {
-                    requestId: { type: "string", maxLength: 100, description: "Combine request id from the prompt." },
-                    prNumber: { type: "integer", minimum: 1, description: "The combined PR; omit if none was opened." },
-                    included: { type: "array", items: { type: "integer" }, description: "Dependabot PRs whose changes are in the combined PR." },
-                    excluded: {
-                        type: "array",
-                        items: { type: "object", properties: { number: { type: "integer" }, reason: { type: "string", maxLength: 500 } }, required: ["number"], additionalProperties: false },
-                    },
-                    summary: { type: "string", maxLength: 4000 },
-                },
-                additionalProperties: false,
-            },
-            handler: async (ctx) => {
-                const { store } = instanceFor(ctx);
-                if (!ctx.input?.requestId && !ctx.input?.included?.length) throw new CanvasError("invalid_input", "Pass requestId, or the included PR numbers.");
-                try {
-                    const rec = await store.recordCombinedPr(ctx.input);
-                    return { ok: true, id: rec.id, status: rec.status, prNumber: rec.prNumber, prState: rec.prState, included: rec.included.length, excluded: rec.excluded.length };
-                } catch (e) {
-                    throw new CanvasError("record_failed", e.message.split("\n")[0]);
-                }
-            },
-        },
-    ],
+    ...canvasManifest,
+    actions: canvasManifest.actions.map((action) => ({
+        ...action,
+        handler: actionHandlers[action.name],
+    })),
     open: async (ctx) => {
         const repo = await resolveRepo(ctx.input);
         let entry = instances.get(ctx.instanceId);
