@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 1,
+  "initialization": "module",
+  "canvases": [
+    {
+      "id": "dependabot-triage",
+      "displayName": "Dependabot triage",
+      "description": "Triage open Dependabot PRs: checks, mergeability, related security alerts and overlaps, with sign-off, merge and Dependabot commands.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+            "description": "owner/name; defaults to the current repository."
+          }
+        },
+        "additionalProperties": false
+      },
+      "actions": [
+        {
+          "name": "refresh",
+          "description": "Reload open Dependabot PRs, mergeability and security alerts from GitHub."
+        },
+        {
+          "name": "get_summary",
+          "description": "Counts by status, security alert coverage, biggest overlap clusters and what the user is currently looking at."
+        },
+        {
+          "name": "list_prs",
+          "description": "List open Dependabot PRs (compact rows), optionally filtered.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "q": {
+                "type": "string",
+                "description": "Free-text filter over title, PR number, directory and dependency names."
+              },
+              "ecosystem": {
+                "type": "string",
+                "description": "Ecosystem, e.g. npm, nuget, actions."
+              },
+              "status": {
+                "type": "string",
+                "enum": ["", "ready", "needs-review", "failing", "pending", "conflicts", "behind", "draft", "unknown"]
+              },
+              "updateType": {
+                "type": "string",
+                "enum": ["", "major", "minor", "patch", "other"]
+              },
+              "securityOnly": { "type": "boolean" },
+              "dependency": {
+                "type": "string",
+                "description": "Exact dependency name (case-insensitive)."
+              },
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 500
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "get_pr",
+          "description": "Full details for one PR, including individual check runs, related alerts and overlaps.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "number": { "type": "integer" }
+            },
+            "required": ["number"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "get_pr_diff",
+          "description": "Unified diff for one PR. Lockfiles are summarised unless includeLockfiles is set or a single path is requested.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "number": { "type": "integer" },
+              "path": {
+                "type": "string",
+                "description": "Only return the diff for this file."
+              },
+              "maxLines": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5000,
+                "description": "Line budget across files (default 400)."
+              },
+              "includeLockfiles": { "type": "boolean" }
+            },
+            "required": ["number"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "focus_pr",
+          "description": "Select and show a PR in the canvas UI.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "number": { "type": "integer" }
+            },
+            "required": ["number"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "select_prs",
+          "description": "Tick PRs in the canvas so the user can apply a bulk action (the user still confirms any approve/merge).",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "numbers": {
+                "type": "array",
+                "items": { "type": "integer" }
+              },
+              "replace": {
+                "type": "boolean",
+                "description": "Replace the current selection (default true)."
+              }
+            },
+            "required": ["numbers"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "set_filters",
+          "description": "Change the canvas filters, grouping or tab.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "q": {
+                "type": "string",
+                "description": "Free-text filter over title, PR number, directory and dependency names."
+              },
+              "ecosystem": {
+                "type": "string",
+                "description": "Ecosystem, e.g. npm, nuget, actions."
+              },
+              "status": {
+                "type": "string",
+                "enum": ["", "ready", "needs-review", "failing", "pending", "conflicts", "behind", "draft", "unknown"]
+              },
+              "updateType": {
+                "type": "string",
+                "enum": ["", "major", "minor", "patch", "other"]
+              },
+              "securityOnly": { "type": "boolean" },
+              "groupBy": {
+                "type": "string",
+                "enum": ["dependency", "directory", "ecosystem", "status", "none"]
+              },
+              "tab": {
+                "type": "string",
+                "enum": ["prs", "alerts", "overlaps"]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "record_review",
+          "description": "Record the agent's review verdict for one or more PRs so it shows in the canvas.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "numbers": {
+                "type": "array",
+                "items": { "type": "integer" },
+                "minItems": 1
+              },
+              "verdict": {
+                "type": "string",
+                "enum": ["safe", "caution", "blocked"]
+              },
+              "summary": {
+                "type": "string",
+                "maxLength": 4000
+              }
+            },
+            "required": ["numbers", "verdict", "summary"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "record_combined_pr",
+          "description": "Record the pull request the agent opened to replace a group of Dependabot PRs (from a canvas combine request), so the canvas can mark the originals as superseded.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "requestId": {
+                "type": "string",
+                "maxLength": 100,
+                "description": "Combine request id from the prompt."
+              },
+              "prNumber": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The combined PR; omit if none was opened."
+              },
+              "included": {
+                "type": "array",
+                "items": { "type": "integer" },
+                "description": "Dependabot PRs whose changes are in the combined PR."
+              },
+              "excluded": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "number": { "type": "integer" },
+                    "reason": { "type": "string", "maxLength": 500 }
+                  },
+                  "required": ["number"],
+                  "additionalProperties": false
+                }
+              },
+              "summary": {
+                "type": "string",
+                "maxLength": 4000
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  ]
+}
