@@ -79,7 +79,7 @@ function toNumbers(value) {
     return [...new Set(nums)];
 }
 
-export async function startInstanceServer({ instanceId, store, agents, onSendToSession, onCombine, onUiState }) {
+export async function startInstanceServer({ instanceId, store, agents, onSendToSession, onOpenSession, onCombine, onUiState }) {
     const token = randomBytes(24).toString("hex");
     const clients = new Set();
     let port = 0;
@@ -178,6 +178,12 @@ export async function startInstanceServer({ instanceId, store, agents, onSendToS
                 if (!numbers.length) return sendJson(res, 400, { error: "No pull requests selected" });
                 const target = parseTarget(body.target, agents);
                 const result = await onSendToSession({ numbers, note: typeof body.note === "string" ? body.note.slice(0, 4000) : "", target });
+                return sendJson(res, 200, { ok: true, ...result });
+            }
+            if (path === "/api/open-session") {
+                const number = Number(body.number);
+                if (!Number.isInteger(number) || !store.prs.has(number)) return sendJson(res, 400, { error: "Pick an open Dependabot PR." });
+                const result = await onOpenSession({ number, note: typeof body.note === "string" ? body.note.trim().slice(0, 4000) : "" });
                 return sendJson(res, 200, { ok: true, ...result });
             }
             if (path === "/api/review/clear") {

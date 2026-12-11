@@ -166,6 +166,34 @@ function buildReviewPrompt(store, instanceId, numbers, note, { background = fals
     return lines.join("\n");
 }
 
+// Extensions can't create app sessions directly, so ask the current session's
+// agent to call the Copilot app's open_pr_session tool on the user's behalf.
+function buildOpenSessionPrompt(store, number, note) {
+    const pr = store.getPr(number);
+    const title = pr?.title ?? `#${number}`;
+    const lines = [
+        `The user clicked "Open in new session" on the Dependabot triage canvas for ${store.repo}#${number} (${title}).`,
+        "",
+        `Call the \`open_pr_session\` tool now with \`repo_full_name: "${store.repo}"\`, \`pr_number: ${number}\` and \`pr_title: ${JSON.stringify(title)}\`.`,
+    ];
+    if (note) {
+        const kickoff = [
+            `You are working on Dependabot pull request ${store.repo}#${number}: ${title}${pr?.url ? ` (${pr.url})` : ""}.`,
+            pr ? `Updates: ${describeUpdates(pr)}. Checks: ${pr.checks ?? "none"}; mergeable: ${pr.mergeable} (${pr.mergeStateStatus}).` : null,
+            "",
+            note,
+        ].filter((l) => l !== null).join("\n");
+        lines.push(`Pass \`kickoff: { prompt: ${JSON.stringify(kickoff)} }\`. Leave the other kickoff options unset.`);
+    } else {
+        lines.push("Omit `kickoff` so the session opens idle for the user to drive.");
+    }
+    lines.push(
+        "",
+        "Do nothing else: don't review, check out or modify the PR yourself. Reply with one short line confirming the session was opened. If the `open_pr_session` tool isn't available in this host, say so in one line and stop.",
+    );
+    return lines.join("\n");
+}
+
 function buildCombinePrompt(store, instanceId, request, note, { background = false } = {}) {
     const snap = store.snapshot();
     const prs = request.numbers.map((n) => snap.prs.find((p) => p.number === n)).filter(Boolean);
@@ -373,6 +401,13 @@ const canvas = createCanvas({
                         description: `Review Dependabot ${numbers.length === 1 ? "PR" : "PRs"} ${numbers.slice(0, 10).map((n) => `#${n}`).join(", ")}${numbers.length > 10 ? "…" : ""}`,
                         buildPrompt: (opts) => buildReviewPrompt(store, instanceId, numbers, note, opts),
                     });
+                },
+                onOpenSession: async ({ number, note }) => {
+                    await session.send({
+                        prompt: buildOpenSessionPrompt(store, number, note),
+                        displayPrompt: `Open ${store.repo}#${number} in a new session (from the Dependabot triage canvas)`,
+                    });
+                    return { target: "main" };
                 },
                 onCombine: async ({ request, note, target }) =>
                     dispatch({
