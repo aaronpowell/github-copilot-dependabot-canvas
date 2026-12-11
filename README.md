@@ -13,6 +13,7 @@ A GitHub Copilot app canvas for managing and triaging Dependabot alerts.
 - Supports filtering and sorting of alerts based on severity and status
 - Show if a PR is related to a security alert
 - Start a session from an alert in Copilot for additional analysis
+- Open a Dependabot PR in a new Copilot app session
 
 ## Getting Started
 

@@ -613,6 +613,7 @@ function renderActions(pr, canWrite) {
         pr.autoMerge ? h("button", { class: "btn", type: "button", disabled: !canWrite, onclick: () => runAction("disable-auto", [pr.number]) }, "Disable auto-merge") : null,
         h("span", { class: "sep" }),
         h("button", { class: "btn btn-accent", type: "button", onclick: () => confirmSend([pr.number]) }, "✦ Review with agent…"),
+        h("button", { class: "btn", type: "button", title: "Open this PR in a new Copilot app session with its own checkout", onclick: () => confirmOpenSession(pr) }, "↗ Open in new session…"),
         pr.overlaps.sameDependency.length ? h("button", { class: "btn btn-accent", type: "button", title: "Send this PR and every PR bumping the same dependency", onclick: () => confirmSend([pr.number, ...pr.overlaps.sameDependency]) }, `✦ Review all ${pr.overlaps.sameDependency.length + 1}`) : null,
         pr.overlaps.sameDependency.length ? h("button", { class: "btn btn-accent", type: "button", title: "Ask an agent to combine this PR and every PR bumping the same dependency into one PR", onclick: () => confirmCombine([pr.number, ...pr.overlaps.sameDependency]) }, `⊕ Combine all ${pr.overlaps.sameDependency.length + 1}…`) : null,
         h("span", { class: "sep" }),
@@ -1320,6 +1321,28 @@ async function confirmSend(nums) {
         dispatchToast(result, `Review of ${nums.length} PR(s)`);
     } catch (e) {
         toast(`Could not send: ${e.message}`, { kind: "error" });
+    }
+}
+
+async function confirmOpenSession(pr) {
+    const note = h("textarea", { placeholder: "Optional: what the new session should start working on (e.g. fix the failing build). Leave empty to open it idle." });
+    const ok = await openModal({
+        title: `Open #${pr.number} in a new session`,
+        body: [
+            h("div", { class: "hint" }, "Asks this Copilot session to open the PR in a new app session with its own checkout of the PR branch. If you add instructions, the new session starts working on them straight away; otherwise it opens idle for you to drive."),
+            prListBlock([pr.number]),
+            note,
+        ],
+        confirmLabel: "Open session",
+        confirmClass: "btn-primary",
+        collect: () => ({ note: note.value.trim() }),
+    });
+    if (!ok) return;
+    try {
+        await api("/api/open-session", { method: "POST", body: { number: pr.number, note: ok.note } });
+        toast(`Opening #${pr.number} in a new session`, { kind: "success", body: "This session will create it and show a button to open it." });
+    } catch (e) {
+        toast(`Could not open a session: ${e.message}`, { kind: "error" });
     }
 }
 
