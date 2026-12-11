@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  AWESOME_COPILOT_FORK: aaronpowell/awesome-copilot
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Check out tagged revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Validate tag and plugin version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node <<'NODE'
+          const { readFileSync, appendFileSync } = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+
+          const tag = process.env.RELEASE_TAG;
+          if (!/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag)) {
+            throw new Error(`Unsupported release tag "${tag}": expected vMAJOR.MINOR.PATCH with no leading zeroes.`);
+          }
+
+          const { version } = JSON.parse(readFileSync('plugin.json', 'utf8'));
+          if (typeof version !== 'string' || version !== tag.slice(1)) {
+            throw new Error(`plugin.json version (${JSON.stringify(version)}) must match release tag "${tag}" without the v prefix.`);
+          }
+
+          const sha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\nsha=${sha}\n`);
+          console.log(`Validated ${tag} at ${sha}`);
+          NODE
+
+  release:
+    name: Publish GitHub Release
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create release with generated notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --generate-notes
+
+  awesome-copilot-pr:
+    name: Update Awesome Copilot listing
+    needs: [validate, release]
+    runs-on: ubuntu-latest
+    environment: awesome-copilot
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+      RELEASE_SHA: ${{ needs.validate.outputs.sha }}
+      RELEASE_TAG: v${{ needs.validate.outputs.version }}
+      RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+      UPDATE_BRANCH: dependabot-triage-v${{ needs.validate.outputs.version }}
+    steps:
+      - name: Check out Awesome Copilot fork
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ env.AWESOME_COPILOT_FORK }}
+          ref: main
+          token: ${{ secrets.AWESOME_COPILOT_PAT }}
+          persist-credentials: false
+
+      - name: Create update branch from upstream
+        id: branch
+        run: |
+          git remote add upstream https://github.com/github/awesome-copilot.git
+          git fetch --no-tags upstream main
+          expected_sha=$(git ls-remote origin "refs/heads/$UPDATE_BRANCH" | cut -f1)
+          echo "expected_sha=$expected_sha" >> "$GITHUB_OUTPUT"
+          git checkout -b "$UPDATE_BRANCH" upstream/main
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+
+      - name: Update external plugin version and source
+        run: |
+          node <<'NODE'
+          const { readFileSync, writeFileSync } = require('node:fs');
+
+          const path = 'plugins/external.json';
+          const entries = JSON.parse(readFileSync(path, 'utf8'));
+          if (!Array.isArray(entries)) {
+            throw new Error('plugins/external.json must contain an array of plugins.');
+          }
+          const matches = entries.filter(entry => entry.name === 'dependabot-triage');
+          if (matches.length !== 1) {
+            throw new Error(`Expected exactly one dependabot-triage entry in ${path}; found ${matches.length}.`);
+          }
+          const plugin = matches[0];
+          if (!plugin.source || typeof plugin.source !== 'object' || Array.isArray(plugin.source)) {
+            throw new Error('dependabot-triage must have a source object.');
+          }
+
+          plugin.version = process.env.RELEASE_VERSION;
+          plugin.source.sha = process.env.RELEASE_SHA;
+          if (Object.hasOwn(plugin.source, 'ref')) {
+            plugin.source.ref = process.env.RELEASE_TAG;
+          }
+          writeFileSync(path, `${JSON.stringify(entries, null, 2)}\n`);
+          NODE
+
+      - name: Install dependencies and regenerate catalog
+        run: |
+          npm ci
+          npm run build
+
+      - name: Commit generated changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all
+          if git diff --cached --quiet; then
+            echo "The upstream listing and generated files already match this release."
+          else
+            git commit -m "Update dependabot-triage to $RELEASE_TAG" \
+              -m "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>"
+          fi
+
+      - name: Push update branch to fork
+        env:
+          GH_TOKEN: ${{ secrets.AWESOME_COPILOT_PAT }}
+          EXPECTED_SHA: ${{ steps.branch.outputs.expected_sha }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            push --force-with-lease="refs/heads/$UPDATE_BRANCH:$EXPECTED_SHA" \
+            origin "HEAD:refs/heads/$UPDATE_BRANCH"
+
+      - name: Open or find upstream pull request
+        env:
+          GH_TOKEN: ${{ secrets.AWESOME_COPILOT_PAT }}
+        run: |
+          fork_owner=${AWESOME_COPILOT_FORK%%/*}
+          head="$fork_owner:$UPDATE_BRANCH"
+          pr_url=$(gh api --method GET repos/github/awesome-copilot/pulls \
+            -f state=all -f base=main -f head="$head" --jq '.[0].html_url // empty')
+          if [[ -z "$pr_url" ]]; then
+            pr_url=$(gh pr create --repo github/awesome-copilot --base main --head "$head" \
+              --title "Update dependabot-triage to $RELEASE_TAG" \
+              --body "Update the dependabot-triage listing and generated catalog for [release $RELEASE_TAG]($RELEASE_URL).")
+          fi
+          echo "$pr_url"
+          printf '### Awesome Copilot update\n\nPull request: %s\n' "$pr_url" >> "$GITHUB_STEP_SUMMARY"
